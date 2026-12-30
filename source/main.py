@@ -126,7 +126,7 @@ def create_prior_knowledge_matrix(df, prior_causal_features):
 
 parser = argparse.ArgumentParser(description="Run the Adult counterfactual example.")
 parser.add_argument("--max-queries", type=int, default=1,
-                    help="Try this many held-out rows in order, stopping at the first complete set.")
+                    help="Evaluate up to this many held-out rows in split order.")
 args = parser.parse_args()
 if args.max_queries < 1:
     parser.error("--max-queries must be positive")
@@ -275,8 +275,18 @@ data_training = data_training.drop(['class'], axis = 1)
 
 exp.train(None, 87, data_training, pre_trained=0)
 
-# Preserve the first held-out query by default. Report every skipped row in demo mode.
+def predict_rows(rows):
+    """Recheck predictions on the displayed data after categorical and numeric rounding."""
+    features = rows.drop(columns="class")
+    encoded = exp.data_interface.get_ohe_min_max_normalized_data(features)
+    with torch.no_grad():
+        return model(torch.tensor(encoded.values).float()).argmax(dim=1).numpy()
+
+
+# Preserve the original single query by default. Keep failed queries in the summary.
 queries = test_dataset.drop(columns="class").head(args.max_queries)
+complete_sets = 0
+rows_with_flip = 0
 for position in range(len(queries)):
     query = queries.iloc[[position]]
     try:
@@ -285,24 +295,19 @@ for position in range(len(queries)):
         print(f"Held-out row {position + 1}: {err}")
         continue
 
-    # The decoder scores continuous proposals before categorical rounding.
-    # Recheck the displayed candidates using the actual classifier.
-    def predict_rows(rows):
-        features = rows.drop(columns="class")
-        encoded = exp.data_interface.get_ohe_min_max_normalized_data(features)
-        with torch.no_grad():
-            return model(torch.tensor(encoded.values).float()).argmax(dim=1).numpy()
-
+    complete_sets += 1
     source_label = predict_rows(result.test_instance_df)[0]
     decoded = result.final_cfs_df.copy()
     decoded["class"] = predict_rows(decoded)
     changed = decoded["class"] != source_label
     print(f"Held-out row {position + 1}: {changed.sum()} of {len(decoded)} candidates "
           "change the prediction after decoding.")
+    if changed.any():
+        rows_with_flip += 1
     print("Original query")
     print(result.test_instance_df.to_string(index=False))
     print("Decoded candidates with verified predictions")
     print(decoded.to_string(index=False))
-    break
-else:
-    print(f"No complete set of proposals in {len(queries)} held-out row(s).")
+
+print(f"Evaluated {len(queries)} query rows. Complete sets: {complete_sets}. "
+      f"Rows with at least one verified prediction change: {rows_with_flip}.")

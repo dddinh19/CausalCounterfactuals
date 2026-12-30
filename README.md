@@ -35,8 +35,8 @@ On Windows, use `.venv\Scripts\python.exe` for the environment's Python interpre
 ## Reading the output
 
 - The [three quick tests](source/test_adult_example.py) exercise one-hot encoding, the sampling limit and the feature columns used for distance metrics. They need no model training.
-- By default, the program tries only the first held-out row. The command above tries up to ten rows in split order, prints each failed attempt and stops at the first complete set of proposals. Each proposal has a budget of 100 draws. Exhausting this budget leaves feasibility unresolved.
-- The final table reports the predicted class after decoding. A candidate is a successful model counterfactual only when that prediction differs from the original. The observed count for a selected query is a demonstration. Estimating success across the test set would require keeping failed queries in the denominator.
+- By default, the program tries only the first held-out row. The command above evaluates the first ten rows in split order and reports every query, including failures. Each proposal has a budget of 100 draws. Exhausting this budget leaves feasibility unresolved.
+- Each candidate table reports the predicted class after decoding. A candidate is a successful model counterfactual only when that prediction differs from the original. The summary counts all attempted rows, completed proposal sets and rows with at least one verified prediction change. These ten queries illustrate the method. They do not estimate performance on the full test set.
 
 ## Reproducibility
 

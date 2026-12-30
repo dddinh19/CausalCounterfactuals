@@ -230,11 +230,14 @@ class PublicData(_BaseData):
         minx = np.array([[0.0] * len(self.ohe_encoded_feature_names)])
         maxx = np.array([[1.0] * len(self.ohe_encoded_feature_names)])
 
-        for idx, feature_name in enumerate(self.continuous_feature_names):
+        for feature_name in self.continuous_feature_names:
+            idx = self.ohe_encoded_feature_names.index(feature_name)
             max_value = self.data_df[feature_name].max()
             min_value = self.data_df[feature_name].min()
 
-            if normalized:
+            if normalized and max_value == min_value:
+                minx[0][idx] = maxx[0][idx] = 0
+            elif normalized:
                 minx[0][idx] = (self.permitted_range[feature_name]
                                 [0] - min_value) / (max_value - min_value)
                 maxx[0][idx] = (self.permitted_range[feature_name]
@@ -317,7 +320,8 @@ class PublicData(_BaseData):
         cont_maxx = list(org_maxx[0][encoded_continuous_feature_indexes])
 
         # decimal precisions for continuous features
-        cont_precisions = [self.get_decimal_precisions()[ix] for ix in range(len(self.continuous_feature_names))]
+        precision = self.get_decimal_precisions(output_type="dict")
+        cont_precisions = [precision[self.ohe_encoded_feature_names[i]] for i in encoded_continuous_feature_indexes]
 
         return minx, maxx, encoded_categorical_feature_indexes, encoded_continuous_feature_indexes, cont_minx, \
             cont_maxx, cont_precisions
@@ -491,7 +495,13 @@ class PublicData(_BaseData):
         temp = pd.concat([ohe_base_df, query_instance], ignore_index=True, sort=False)
         temp = self.one_hot_encode_data(temp)
         temp = temp.tail(query_instance.shape[0]).reset_index(drop=True)
-        # returns a pandas dataframe with all numeric values
+        # The template orders continuous columns by declaration, whereas the
+        # classifier was fitted in the order produced by training-set encoding.
+        if hasattr(self, "ohe_encoded_feature_names"):
+            unexpected = temp.columns.difference(self.ohe_encoded_feature_names + [self.outcome_name])
+            if len(unexpected):
+                raise ValueError(f"Unknown features or categories: {unexpected.tolist()}")
+            temp = temp.loc[:, self.ohe_encoded_feature_names]
         return self.normalize_data(temp).apply(pd.to_numeric)
 
     def get_inverse_ohe_min_max_normalized_data(self, transformed_data):

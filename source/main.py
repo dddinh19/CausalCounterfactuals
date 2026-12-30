@@ -1,313 +1,189 @@
+"""Train and evaluate the Adult conditional VAE without running anything on import."""
 import argparse
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
-import pandas as pd
 import numpy as np
-import lingam
+import pandas as pd
+import torch
+from sklearn.metrics import accuracy_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from torch.utils.data import TensorDataset
 
 import dice_ml
-from dice_ml.explainer_interfaces.feasible_base_vae import SamplingLimitError
-from dice_ml.utils.neuralnetworks import train_and_save_model
-from sklearn.model_selection import train_test_split
-from dice_ml.utils.neuralnetworks import AdvancedNet
+from dice_ml.explainer_interfaces.feasible_model_approx import FeasibleModelApprox
+from dice_ml.utils.causal_graph import CausalGraph
+from dice_ml.utils.neuralnetworks import AdvancedNet, train_and_save_model
 
-import torch
-from torch.utils.data import Dataset
-
-
-class MyDataset(Dataset):
-    def __init__(self, inputs, labels):
-        self.inputs = inputs
-        self.labels = labels
-
-    def __len__(self):
-        return len(self.inputs)
-
-    def __getitem__(self, idx):
-        return self.inputs[idx], self.labels[idx]
+DATASET = Path(__file__).resolve().parents[1] / "datasets" / "adult.csv"
+# Keep the original spelling of matiral-status for compatibility with the published example.
+RAW = ("age workclass fnlwgt education education-num matiral-status occupation "
+       "relationship race sex capital-gain capital-loss hours-per-week native-country class").split()
+NUMERIC = ["age", "education-num", "hours-per-week"]
+FIXED = ["age", "race", "sex", "native-country"]
+SUPPORT = ["matiral-status", "relationship", "sex"]
 
 
-def load_data(path: str) -> pd.DataFrame:
-    column_names = ["age", "workclass", "fnlwgt", "education", "education-num", "matiral-status", "occupation",
-                    "relationship", "race", "sex", "captital-gain", "captital-loss", "hours-per-week", "native-country", "class"]
-    data = pd.read_csv(path, delimiter=', ', names=column_names, engine='python')
-    data['class'] = data['class'].replace({'<=50K': 0, '>50K': 1})
-    data = data.drop(["captital-loss", "captital-gain", "education", "fnlwgt"], axis=1)
-    # data = data.select_dtypes('number')
-    data = data.replace('?', np.nan)
-    data = data.dropna()
-    return data
-
-def load_model(model_path, x_train):
-    model = AdvancedNet(x_train)  # MyModel() should be the architecture of your model
-    model.load_state_dict(torch.load(model_path))
-    model.eval()
-    return model
-
-def normalize_df(df):
-    result = df.copy()
-    for feature_name in df.columns:
-        max_value = df[feature_name].max()
-        min_value = df[feature_name].min()
-        result[feature_name] = (df[feature_name] - min_value) / (max_value - min_value)
-    return result
-
-def estimate_lingam(X: pd.DataFrame, prior_knowledge_matrix=None) -> tuple[pd.Index, list, list]:
-    model = lingam.DirectLiNGAM(prior_knowledge=prior_knowledge_matrix)
-    model.fit(X)
-    vertices = X.columns
-    directed_edges = []
-    bi_edges = []
-    for i, j in zip(*np.nonzero(model.adjacency_matrix_)):
-        directed_edges.append((vertices[j], vertices[i]))
-    return vertices, directed_edges, bi_edges
-
-def get_top_casual(X: pd.DataFrame, num_top_relationships, prior_knowledge_matrix=None):
-    model = lingam.DirectLiNGAM(prior_knowledge=prior_knowledge_matrix)
-    model.fit(X)
-    column_name = X.columns
-    casual_direction = []
-
-    # Get the top causal relationships
-    top_adjacency_matrix = model.get_top_causal_relationships(num_top_relationships)
-
-    for i, j in zip(*np.nonzero(top_adjacency_matrix)):
-        casual_direction.append((column_name[j], column_name[i]))
-    return casual_direction
-
-def get_adjacency_matrix(X: pd.DataFrame, prior_knowledge_matrix=None):
-    model = lingam.DirectLiNGAM(prior_knowledge=prior_knowledge_matrix)
-    model.fit(X)
-    return model.adjacency_matrix_
-
-def create_prior_knowledge_matrix(df, prior_causal_features):
-    """
-    Creates a prior knowledge matrix from a list of feature pairs with causal relationships.
-    
-    :param df: DataFrame containing the data
-    :type df: pd.DataFrame
-    :param prior_causal_features: List of tuples containing pairs of features with causal relationships (cause, effect)
-    :type prior_causal_features: List[Tuple[str, str]]
-    :return: Prior knowledge matrix
-    :rtype: np.ndarray
-    """
-    n_features = df.shape[1]
-    prior_knowledge_matrix = np.full((n_features, n_features), -1)
-    
-    def get_index(prefix):
-        return [idx for idx, col in enumerate(df.columns) if col.startswith(prefix)]
-    
-    for prior_causal_feature in prior_causal_features:
-        effect, cause, element = prior_causal_feature
-    
-        if cause and effect:  # cả cause và effect đều không rỗng
-            cause_indices = get_index(cause)
-            effect_indices = get_index(effect)
-        
-            for cause_idx in cause_indices:
-                for effect_idx in effect_indices:
-                    prior_knowledge_matrix[cause_idx, effect_idx] = int(element)
-    
-        elif cause:  # chỉ cause không rỗng
-            indices = get_index(cause)
-            if indices:
-                prior_knowledge_matrix[indices, :] = int(element)
-    
-        elif effect:  # chỉ effect không rỗng
-            indices = get_index(effect)
-            if indices:
-                prior_knowledge_matrix[:, indices] = int(element)
-    
-        else:
-            print('At least one of the cause and effect must exist')
-                
-    return prior_knowledge_matrix
+def load_data(path=DATASET):
+    frame = pd.read_csv(path, names=RAW, skipinitialspace=True, na_values="?")
+    frame = frame.drop(columns=["capital-loss", "capital-gain", "education", "fnlwgt"]).dropna()
+    frame["class"] = frame["class"].map({"<=50K": 0, ">50K": 1})
+    if frame["class"].isna().any():
+        raise ValueError("Unexpected Adult income label")
+    return frame
 
 
-parser = argparse.ArgumentParser(description="Run the Adult counterfactual example.")
-parser.add_argument("--max-queries", type=int, default=1,
-                    help="Evaluate up to this many held-out rows in split order.")
-args = parser.parse_args()
-if args.max_queries < 1:
-    parser.error("--max-queries must be positive")
+def split_data(validation=False):
+    df = load_data()
+    train, test = train_test_split(df, test_size=.2, random_state=1, stratify=df["class"])
+    if validation:
+        # Keep unique categories in the training partition so encoding is defined.
+        train, test = train_test_split(train, test_size=.1, random_state=42, stratify=train["class"])
+        categorical = df.columns.difference(NUMERIC + ["class"])
+        missing = [~test[f].isin(train[f]) for f in categorical]
+        move = np.logical_or.reduce(missing)
+        train, test = pd.concat([train, test[move]]), test[~move]
+    return train, test
 
-# Processing data, creating train_dataset and test_dataset
-source_dir = Path(__file__).resolve().parent
-data = load_data(str(source_dir.parent / "datasets" / "adult.csv"))
-(source_dir / "dice_ml" / "utils" / "sample_trained_models").mkdir(parents=True, exist_ok=True)
-dataset = data.drop(["class"], axis = 1)
-target = data["class"]  # outcome variable
-train_dataset, test_dataset, _, _ = train_test_split(data, target, test_size=0.2, random_state = 1, stratify=target)
 
-d = dice_ml.Data(dataframe=train_dataset, data_name='adult',
-                 continuous_features=['age', 'education-num', 'hours-per-week'],
-                 outcome_name='class')
-
-# Target encoding train_dataset, preparing for input into DirectLiNGAM
-process_data = train_dataset.copy()
-mapping_tables = {}
-
-for categorical_feature_name in d.categorical_feature_names:
-    mapping_dict = train_dataset.groupby(categorical_feature_name)['class'].mean().to_dict()
-    process_data[categorical_feature_name] = train_dataset[categorical_feature_name].map(mapping_dict)
-    mapping_tables[categorical_feature_name] = mapping_dict
-
-process_dataset = process_data.drop(['class'], axis = 1)
-# Using prior knowledge and finding causal relationships
-prior_causal_features = [('','age','0'),('','race','0'),('','sex','0'),('','native-country','0')]
-prior_knowledge_matrix = create_prior_knowledge_matrix(process_dataset, prior_causal_features)
-
-adjacency_matrix = get_adjacency_matrix(process_dataset, prior_knowledge_matrix)
-
-# Create new adjacency matrix
-process_data = train_dataset.copy()
-process_data = d.one_hot_encode_data(process_data)
-process_dataset = process_data.drop(["class"], axis = 1)
-
-# Initialize the weight matrix with zeros
-weights = np.zeros(len(process_dataset.columns))
-
-# Loop through all columns in process_dataset
-for i, column in enumerate(process_dataset.columns):
-    # If the column is a continuous feature, the weight will be 1
-    if column in d.continuous_feature_names:
-        weights[i] = 1
+def build(train, cfg, folder, *, reuse=None):
+    seed = cfg["seed"]
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    data = dice_ml.Data(dataframe=train, data_name="adult", continuous_features=NUMERIC,
+                        outcome_name="class")
+    encoded = data.one_hot_encode_data(data.data_df)
+    data.create_ohe_params(encoded)
+    matrix = data.normalize_data(encoded).loc[:, data.ohe_encoded_feature_names]
+    x = torch.tensor(matrix.to_numpy(dtype=np.float32))
+    y = torch.tensor(train["class"].to_numpy(), dtype=torch.long)
+    graph = CausalGraph.fit(data, roots=FIXED, seed=seed)
+    if reuse is None:
+        model = train_and_save_model(TensorDataset(x, y), x, None, cfg["classifier_epochs"])
     else:
-        # For categorical features, find the original feature and the category value
-        # For example, 'gender_Male' will revert to 'gender' and 'Male'
-        original_feature = column.split("_")[0]
-        category = column.split("_")[-1]
-
-        # Apply the corresponding weight from mapping_tables
-        if original_feature in mapping_tables:
-            # Check if the category exists in the mapping_dict of the original feature
-            if category in mapping_tables[original_feature]:
-                weights[i] = mapping_tables[original_feature][category]
-                
-new_matrix_size = len(process_dataset.columns)
-new_matrix = np.zeros((new_matrix_size, new_matrix_size))
-
-new_order_cols = d.continuous_feature_names + d.categorical_feature_names
-data_order = data[new_order_cols]
-
-# Create a new DAG matrix with the new column order
-dag_matrix_size = len(dataset.columns)
-dag_matrix = np.zeros((dag_matrix_size, dag_matrix_size))
-
-# Create a mapping from old column names to new column indices
-column_index_mapping = {col: index for index, col in enumerate(new_order_cols)}
-
-# Map the values from the old DAG matrix to the new matrix based on the new column order
-for old_index, col in enumerate(dataset.columns):
-    new_index = column_index_mapping.get(col)
-    if new_index is not None:
-        dag_matrix[new_index, new_index] = adjacency_matrix[old_index, old_index]
-
-        for inner_old_index, inner_col in enumerate(dataset.columns):
-            inner_new_index = column_index_mapping.get(inner_col)
-            if inner_new_index is not None:
-                dag_matrix[new_index, inner_new_index] = adjacency_matrix[old_index, inner_old_index]
-
-# We need a way to map old indices to new
-index_mapping = {}
-new_index = 0
-
-# Iterate through all columns in the original data
-for col in data_order.columns:
-    if col in d.categorical_feature_names:
-        # Create new columns from one-hot encoding
-        new_features = [col_name for col_name in process_dataset.columns if col_name.startswith(col + "_")]
-
-        # Create new columns from one-hot encoding
-        for i in range(len(new_features)):
-            index_mapping[new_index] = data_order.columns.get_loc(col)  # ánh xạ từ chỉ mục mới sang cũ
-            new_index += 1
+        model = AdvancedNet(x)
+        model.load_state_dict(torch.load(reuse/"classifier.pt", map_location="cpu", weights_only=True))
+        model.eval()
+    torch.manual_seed(seed)
+    generator = FeasibleModelApprox(
+        data, SimpleNamespace(model=model), adj_matrix=graph, epochs=cfg["epochs"],
+        fixed=cfg["fixed"], support=cfg["support"],
+        save_path=(reuse or folder)/"generator.pt",
+    )
+    if not torch.equal(generator.space.encode(train.drop(columns="class")), x):
+        raise ValueError("Training and inference encodings disagree")
+    generator.train(pre_trained=reuse is not None)
+    torch.save(model.state_dict(), folder/"classifier.pt")
+    if reuse is not None:
+        torch.save(generator.cf_vae.state_dict(), folder/"generator.pt")
     else:
-        # For non-categorical columns, we keep the mapping the same
-        index_mapping[new_index] = data_order.columns.get_loc(col)
-        new_index += 1
-
-# Create a new matrix with updated weights
-for i in range(new_matrix_size):
-    for j in range(new_matrix_size):
-        old_i = index_mapping.get(i)  
-        old_j = index_mapping.get(j)  
-
-        if old_i is not None and old_j is not None:  # Only update when both indices exist
-            new_matrix[i, j] = dag_matrix[old_i, old_j]*weights[j] 
-
-# Prepare data for training the model
-input_data = normalize_df(process_dataset).values
-output_data = process_data['class'].values
-
-x_train = input_data
-y_train = output_data
-
-train_data = MyDataset(x_train,y_train)
-
-train_and_save_model(train_data, x_train, 'model_weights_adult.pth')
-model = load_model('model_weights_adult.pth', x_train)
+        pd.DataFrame(generator.history).to_csv(folder/"loss.csv", index=False)
+        print(f"Trained on {len(train)} rows. Final weighted loss terms {generator.history[-1]}")
+    return generator
 
 
+@torch.inference_mode()
+def evaluate(generator, test, cfg, folder):
+    rows = test.drop(columns="class")
+    prob = generator.pred_model(generator.space.encode(rows)).detach().numpy()
+    torch.manual_seed(cfg["sampling_seed"])
+    queries, cfs = generator.sample_many(
+        rows.iloc[:cfg["n_queries"]], cfg["requested"], max_draws=cfg["max_draws"],
+        mc_dropout=cfg["mc_dropout"])
+    queries.to_csv(folder/"queries.csv", index=False)
+    cfs.to_csv(folder/"counterfactuals.csv", index=False)
+    complete = queries.found == cfg["requested"]
+    summary = {
+        "evaluation_rows": len(test),
+        "classifier_accuracy": accuracy_score(test["class"], prob.argmax(1)),
+        "classifier_auc": roc_auc_score(test["class"], prob[:, 1]),
+        "queries": len(queries),
+        "complete": int(complete.sum()),
+        "partial": int((~complete & (queries.found > 0)).sum()),
+        "empty": int((queries.found == 0).sum()),
+        "verified_candidates": len(cfs),
+        "median_draws": float(queries.draws.median()),
+    }
+    for label in (0, 1):
+        mask = queries.source == label
+        summary[f"from_{label}"] = {"queries": int(mask.sum()), "complete": int((complete & mask).sum())}
+    if len(cfs):
+        # Compare feature columns only. A distinct row can differ by a single numeric edit.
+        features = generator.data_interface.feature_names
+        origins = queries.set_index("query_id").loc[cfs.query_id, features].reset_index(drop=True)
+        changed = (origins.to_numpy() != cfs[features].to_numpy()).sum(axis=1)
+        summary["mean_changed_features"] = float(changed.mean())
+        cats = generator.data_interface.categorical_feature_names
+        distinct_cats = cfs.drop_duplicates(["query_id"] + cats).groupby("query_id").size()
+        summary["mean_category_patterns_per_query"] = float(
+            distinct_cats.reindex(queries.query_id, fill_value=0).mean())
+        a = generator.space.encode(origins)
+        b = generator.space.encode(cfs[features])
+        summary["mean_squared_residual_change"] = generator.cf_vae.causal_loss(b, a).item()
+    (folder/"summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    print(queries[["query_id", "source", "target", "draws", "found"]].head(10).to_string(index=False))
+    if len(queries) == 1:
+        print(cfs.to_string(index=False))
+    print(json.dumps(summary, indent=2))
+    print(f"Run saved in {folder.resolve()}")
 
-# Prepare data fpr DiCE
-process_data = train_dataset
 
-d = dice_ml.Data(dataframe=process_data, data_name='adult',
-                 continuous_features=['age', 'hours-per-week', 'education-num'],
-                 outcome_name='class')
-
-# Pre-trained ML model
-backend = {'model': 'pytorch_model.PyTorchModel',
-           'explainer': 'feasible_model_approx.FeasibleModelApprox'}
-
-# Training DiCE
-m = dice_ml.Model(model=model, backend=backend)
-
-adj_matrix = torch.tensor(new_matrix, dtype=torch.float32)
-
-exp = dice_ml.Dice(d, m, method=None, encoded_size=30, adj_matrix = adj_matrix, lr=1e-2,
-                   batch_size=4096, validity_reg=76.0, margin=0.344, epochs=25,
-                   wm1=1e-2, wm2=1e-2, wm3=1e-2)
-
-data_training = d.one_hot_encode_data(process_data)
-data_training = data_training.drop(['class'], axis = 1)
-
-exp.train(None, 87, data_training, pre_trained=0)
-
-def predict_rows(rows):
-    """Recheck predictions on the displayed data after categorical and numeric rounding."""
-    features = rows.drop(columns="class")
-    encoded = exp.data_interface.get_ohe_min_max_normalized_data(features)
-    with torch.no_grad():
-        return model(torch.tensor(encoded.values).float()).argmax(dim=1).numpy()
+def positive(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("Expected a positive integer")
+    return value
 
 
-# Preserve the original single query by default. Keep failed queries in the summary.
-queries = test_dataset.drop(columns="class").head(args.max_queries)
-complete_sets = 0
-rows_with_flip = 0
-for position in range(len(queries)):
-    query = queries.iloc[[position]]
-    try:
-        result = exp.generate_counterfactuals(query, total_CFs=10, desired_class="opposite")
-    except SamplingLimitError as err:
-        print(f"Held-out row {position + 1}: {err}")
-        continue
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--max-queries", type=positive, default=1)
+    group.add_argument("--all", action="store_true")
+    parser.add_argument("--total-cfs", type=positive, default=10)
+    parser.add_argument("--max-draws", type=positive, default=2000, help="Budget per input row")
+    parser.add_argument("--seed", type=int, default=42, help="Training seed")
+    parser.add_argument("--sampling-seed", type=int, default=1)
+    parser.add_argument("--epochs", type=positive, default=25)
+    parser.add_argument("--classifier-epochs", type=positive, default=50)
+    parser.add_argument("--validation", action="store_true", help="Evaluate an inner training split")
+    parser.add_argument("--no-mc-dropout", action="store_true")
+    parser.add_argument("--reuse", type=Path, help="Load models from a previous run")
+    parser.add_argument("--output", type=Path, help="New directory, defaults to a unique directory under runs")
+    args = parser.parse_args()
+    torch.set_num_threads(1)
+    train, test = split_data(args.validation)
+    if not args.all and args.max_queries > len(test):
+        parser.error(f"Only {len(test)} rows available in the evaluation split")
+    cfg = dict(seed=args.seed, sampling_seed=args.sampling_seed, fixed=FIXED, support=SUPPORT,
+               validation=args.validation, train_rows=len(train), requested=args.total_cfs,
+               n_queries=len(test) if args.all else args.max_queries, max_draws=args.max_draws,
+               mc_dropout=not args.no_mc_dropout, epochs=args.epochs,
+               classifier_epochs=args.classifier_epochs)
+    if args.reuse:
+        previous = json.loads((args.reuse/"config.json").read_text())
+        if previous["validation"] != cfg["validation"] or previous["train_rows"] != len(train):
+            parser.error("The saved run was fitted on a different split")
+        for key in ("seed", "epochs", "classifier_epochs"):
+            cfg[key] = previous[key]
+    if args.output:
+        folder = args.output
+        if folder.exists():
+            parser.error("Use a new output directory to preserve the existing run")
+        folder.mkdir(parents=True)
+    else:
+        from tempfile import mkdtemp
+        root = Path(__file__).resolve().parents[1]/"runs"
+        root.mkdir(exist_ok=True)
+        folder = Path(mkdtemp(prefix="adult-", dir=root))
+    generator = build(train, cfg, folder, reuse=args.reuse)
+    cfg["columns"] = generator.space.columns
+    if args.reuse and previous["columns"] != cfg["columns"]:
+        raise ValueError("Incompatible feature order in saved run")
+    (folder/"config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    evaluate(generator, test, cfg, folder)
 
-    complete_sets += 1
-    source_label = predict_rows(result.test_instance_df)[0]
-    decoded = result.final_cfs_df.copy()
-    decoded["class"] = predict_rows(decoded)
-    changed = decoded["class"] != source_label
-    print(f"Held-out row {position + 1}: {changed.sum()} of {len(decoded)} candidates "
-          "change the prediction after decoding.")
-    if changed.any():
-        rows_with_flip += 1
-    print("Original query")
-    print(result.test_instance_df.to_string(index=False))
-    print("Decoded candidates with verified predictions")
-    print(decoded.to_string(index=False))
 
-print(f"Evaluated {len(queries)} query rows. Complete sets: {complete_sets}. "
-      f"Rows with at least one verified prediction change: {rows_with_flip}.")
+if __name__ == "__main__":
+    main()

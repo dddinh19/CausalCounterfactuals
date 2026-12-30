@@ -1,4 +1,3 @@
-from torch import nn, sigmoid
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
@@ -19,7 +18,8 @@ class FFNetwork(nn.Module):
     def forward(self, x):
         x = self.flatten(x)
         logits = self.linear_relu_stack(x)
-        output = nn.functional.softmax(logits, dim=1)
+        # A single logit represents the positive class. Its one-value softmax is always 1.
+        out = torch.sigmoid(logits)
         if not self.is_classifier:
             out = 3 * out  # output between 0 and 3
         return out
@@ -73,55 +73,54 @@ class AdvancedNet(nn.Module):
         self.layer4 = nn.Dropout(0.5) # Regularization
         self.output_layer = nn.Linear(16, 2)
 
-    def forward(self, x):
+    def logits(self, x):
+        """Raw class scores for cross entropy and the VAE's margin loss."""
         x = F.relu(self.layer1(x))
-        x = self.layer2(x) # Batch normalization
+        x = self.layer2(x)
         x = F.relu(self.layer3(x))
-        x = self.layer4(x) # Dropout
-        x = torch.softmax(self.output_layer(x), dim=1)
-        return x
-    
-def train_and_save_model(train_data, x_train, model_path):
-   
-    batch_size = 500
-    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True)
+        return self.output_layer(self.layer4(x))
 
-    model = AdvancedNet(x_train)  # Initialize your model architecture
-    # We will use Adam as our optimizer
-    criterion = nn.CrossEntropyLoss() 
+    def forward(self, x):
+        """DiCE expects class probabilities at prediction time."""
+        return torch.softmax(self.logits(x), dim=1)
+
+
+def train_and_save_model(train_data, x_train, model_path, epochs=50):
+    """Fit the classifier and optionally save its weights."""
+    if epochs < 1:
+        raise ValueError("epochs must be positive")
+    train_loader = DataLoader(train_data, batch_size=500, shuffle=True)
+    model = AdvancedNet(x_train)
+    criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=0.001)
 
-    num_epochs = 50
-    for epoch in range(num_epochs):
-        for i, (inputs, labels) in enumerate(train_loader):
-            inputs = inputs.float()
-
-            # Forward pass
-            outputs = model(inputs)
-            loss = criterion(outputs, labels)
-
-            # Backward and optimize
+    for _ in range(epochs):
+        for inputs, labels in train_loader:
             optimizer.zero_grad()
+            loss = criterion(model.logits(inputs.float()), labels.long())
             loss.backward()
             optimizer.step()
 
-    torch.save(model.state_dict(), model_path)
+    if model_path is not None:
+        torch.save(model.state_dict(), model_path)
+    return model.eval()
+
 
 def valid_model(model, val_dataset):
     valid_loader = DataLoader(val_dataset, batch_size=25)
-    criterion = nn.CrossEntropyLoss() 
-
+    criterion = nn.CrossEntropyLoss(reduction="sum")
     valid_loss = 0.0
     correct = 0
-    criterion = nn.CrossEntropyLoss()  # Hoặc hàm loss phù hợp với bài toán của bạn
-
-    with torch.no_grad():
-        for data, target in valid_loader:
-            data = data.float()
-            output = model(data)
-            valid_loss += criterion(output, target).item()
-            pred = output.argmax(dim=1, keepdim=True)
-            correct += pred.eq(target.view_as(pred)).sum().item()
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for data, target in valid_loader:
+                output = getattr(model, "logits", model)(data.float())
+                valid_loss += criterion(output, target.long()).item()
+                correct += (output.argmax(dim=1) == target).sum().item()
+    finally:
+        model.train(was_training)
 
     valid_loss /= len(valid_loader.dataset)
     valid_accuracy = 100. * correct / len(valid_loader.dataset)

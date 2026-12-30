@@ -220,16 +220,13 @@ def get_base_gen_cf_initialization(data_interface, encoded_size, adj_matrix, con
     df = data_interface.normalize_data(data_interface.one_hot_encoded_data)
     encoded_data = df[data_interface.ohe_encoded_feature_names + [data_interface.outcome_name]]
     dataset = encoded_data.to_numpy()
-    print('Dataset Shape:',  encoded_data.shape)
-    print('Datasets Columns:', encoded_data.columns)
-
-    # Normalise_Weights
-    normalise_weights = {}
-    for idx in range(len(cont_minx)):
-        _max = cont_maxx[idx]
-        _min = cont_minx[idx]
-        normalise_weights[idx] = [_min, _max]
-
+    # The OHE matrix follows training column order. Names declared in
+    # continuous_features may have a different order or a narrower permitted range.
+    normalise_weights = {
+        idx: [float(data_interface.data_df[name].min()), float(data_interface.data_df[name].max())]
+        for idx, name in enumerate(data_interface.ohe_encoded_feature_names)
+        if name in data_interface.continuous_feature_names
+    }
 
     # BaseGenCF Model
     cf_vae = CF_VAE2(data_interface, encoded_size, adj_matrix)

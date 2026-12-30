@@ -161,116 +161,69 @@ def my_softmax(input, axis=1):
     return soft_max_1d.transpose(axis, 0)
 
 class CF_VAE2(nn.Module):
+    """Conditional VAE with one graph context per query and independent latent draws."""
 
     def __init__(self, d, encoded_size, adj_matrix):
-
-        super(CF_VAE2, self).__init__()
-
-        self.encoded_size = encoded_size
-        self.adj_matrix = adj_matrix
-        # Tìm các hàng có tất cả giá trị bằng 0
-        zero_rows = torch.all(adj_matrix == 0, dim=1)
-
-        # Lấy chỉ số của những hàng đó
-        self.zero_row_indices = torch.nonzero(zero_rows).view(-1)
-        self.adj_matrixforzen = preprocess_adj_new(self.adj_matrix).float()
-        self.adj_matrixforzde = preprocess_adj_new1(self.adj_matrix).float()
-
+        super().__init__()
         self.data_size = len(d.ohe_encoded_feature_names)
-        self.Wa = nn.Parameter(torch.zeros(1, self.data_size), requires_grad=True)
+        self.encoded_size = encoded_size
+        self.graph = adj_matrix
+        if torch.is_tensor(adj_matrix):
+            # Compatibility for callers with a graph already in model coordinates.
+            self.register_buffer("operator", preprocess_adj_new(adj_matrix).float())
+            context_size = self.data_size
+        else:
+            context_size = self.graph.n_nodes
+        self.encoded_categorical_feature_indexes = d.get_encoded_categorical_feature_indexes()
+        self.encoded_continuous_feature_indexes = [
+            i for i, name in enumerate(d.ohe_encoded_feature_names)
+            if name in d.continuous_feature_names
+        ]
+        cond_size = self.data_size + context_size + 1
 
-        self.minx, self.maxx, self.encoded_categorical_feature_indexes, self.encoded_continuous_feature_indexes, \
-            self.cont_minx, self.cont_maxx, self.cont_precisions = d.get_data_params_for_gradient_dice()
+        def encoder():
+            return nn.Sequential(nn.Linear(cond_size, 48), nn.ReLU(),
+                                 nn.Linear(48, 32), nn.ReLU(), nn.Linear(32, encoded_size))
 
-        flattened_indexes = [item for sublist in self.encoded_categorical_feature_indexes for item in sublist]
-        self.encoded_continuous_feature_indexes = [ix for ix in range(len(self.minx[0])) if ix not in flattened_indexes]
-        self.encoded_start_cat = len(self.encoded_continuous_feature_indexes)
-
-
-        self.encoder_mean = nn.Sequential(
-            nn.Linear(self.data_size*2+1, 32),
-            nn.BatchNorm1d(32),
-            nn.Dropout(0.5),
-            nn.ReLU(),
-            nn.Linear(32, 16),
-            nn.BatchNorm1d(16),
-            nn.Dropout(0.5),
-            nn.ReLU(),
-            nn.Linear(16, self.encoded_size)
-            )
-
-        self.encoder_var = nn.Sequential(
-            nn.Linear(self.data_size*2+1, 32),
-            nn.BatchNorm1d(32),
-            nn.Dropout(0.5),
-            nn.ReLU(),
-            nn.Linear(32, 16),
-            nn.BatchNorm1d(16),
-            nn.Dropout(0.5),
-            nn.ReLU(),
-            nn.Linear(16, self.encoded_size),
-            nn.Sigmoid()
-            )
-
-        # Plus 1 to the input encoding size and data size to incorporate the target class label
+        self.encoder_mean = encoder()
+        self.encoder_var = encoder()
         self.decoder_mean = nn.Sequential(
-            nn.Linear(self.encoded_size+self.data_size+1, 16),
-            nn.BatchNorm1d(16),
-            nn.Dropout(0.5),
-            nn.ReLU(),
-            nn.Linear(16, 32),
-            nn.BatchNorm1d(32),
-            nn.Dropout(0.5),
-            nn.ReLU(),
-            nn.Linear(32, self.data_size),
-            nn.Sigmoid()
-            )
+            nn.Linear(cond_size + encoded_size, 64), nn.BatchNorm1d(64),
+            nn.Dropout(0.25), nn.ReLU(),
+            nn.Linear(64, 64), nn.BatchNorm1d(64),
+            nn.Dropout(0.25), nn.ReLU(), nn.Linear(64, self.data_size)
+        )
 
-    def encoder(self, x):
-        mean = self.encoder_mean(x)
-        logvar = 0.5 + self.encoder_var(x)
-        return mean, logvar
-    
-    def sample_latent_code(self, mean, logvar):
-        eps = torch.randn_like(logvar)
-        return mean + torch.sqrt(logvar)*eps
-    
-    def forward(self, x, c):
-        c = c.view(c.shape[0], 1)
-        c = torch.tensor(c).float()
-        res = {}
-        mc_samples = 50
-        z = torch.matmul(x, self.adj_matrixforzen)
-        em, ev = self.encoder(torch.cat((x, z, c), 1))
-        res['em'] = em
-        res['ev'] = ev
-        res['x_pred'] = []            
-        res['x_pred_causal'] = []
-        res['mc_samples'] = mc_samples
-        res['adj_matrix'] = self.adj_matrix
-        res['z'] = z
+    def causal_loss(self, proposal, x):
+        if torch.is_tensor(self.graph):
+            delta = (proposal - x) @ self.operator
+            children = self.graph.ne(0).any(1)
+            return (delta.square() * children).sum(-1).mean() / children.sum().clamp_min(1)
+        return self.graph.loss(proposal, x)
 
-        for _ in range(mc_samples):
-            z_latent = self.sample_latent_code(em, ev)
-            x_pred = self.decoder_mean(torch.cat((z_latent, z, c), 1))
-            x_pred_causal = torch.matmul(x_pred, self.adj_matrixforzen)
-            res['x_pred'].append(x_pred)
-            res['x_pred_causal'].append(x_pred_causal)
-
-        return res
+    def forward(self, x, c, samples=1):
+        context = x @ self.operator if torch.is_tensor(self.graph) else self.graph(x)
+        cond = torch.cat((x, context, c.reshape(-1, 1).to(x)), dim=1)
+        mean = self.encoder_mean(cond)
+        log_var = self.encoder_var(cond).clamp(-8, 4)
+        eps = torch.randn(samples, *mean.shape, device=x.device, dtype=x.dtype)
+        latent = mean + (0.5 * log_var).exp() * eps
+        inputs = torch.cat((latent, cond.expand(samples, -1, -1)), dim=-1)
+        logits = self.decoder_mean(inputs.flatten(0, 1)).reshape(samples, *x.shape)
+        # Center numeric edits on the query. One categorical logit per known level.
+        proposal = torch.empty_like(logits)
+        ix = self.encoded_continuous_feature_indexes
+        proposal[..., ix] = (x[:, ix] + 0.5 * logits[..., ix].tanh()).clamp(0, 1)
+        for g in self.encoded_categorical_feature_indexes:
+            proposal[..., g] = (logits[..., g] + 1.5 * x[:, g]).softmax(dim=-1)
+        return {"mean": mean, "log_var": log_var, "x_pred": proposal}
 
     def compute_elbo(self, x, c, pred_model):
-        c = torch.tensor(c).float()
-        c = c.view(c.shape[0], 1)
-        
-        z = torch.matmul(x, self.adj_matrixforzen)
-        em, ev = self.encoder(torch.cat((x, z, c), 1))
+        """Legacy raw proposal API. Final acceptance requires decoding and re-scoring."""
+        p = self(x, c)["x_pred"][0]
+        return x, p, pred_model(p).argmax(1)
 
-        z_latent = self.sample_latent_code(em, ev)
-        x_pred = self.decoder_mean(torch.cat((z_latent, z, c), 1))
 
-        return x, x_pred, torch.argmax(pred_model(x_pred), dim=1)
-    
 class AutoEncoder(nn.Module):
 
     def __init__(self, d, encoded_size):

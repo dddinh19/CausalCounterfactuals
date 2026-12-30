@@ -289,7 +289,9 @@ class PublicData(_BaseData):
 
     def one_hot_encode_data(self, data):
         """One-hot-encodes the data."""
-        return pd.get_dummies(data, drop_first=False, columns=self.categorical_feature_names).astype(int)
+        # Category templates have empty numeric fields until the query is appended.
+        # Only cast the new indicators so continuous features retain their values.
+        return pd.get_dummies(data, drop_first=False, columns=self.categorical_feature_names, dtype=int)
     
     def create_ohe_params(self, one_hot_encoded_data):
         if len(self.categorical_feature_names) > 0:

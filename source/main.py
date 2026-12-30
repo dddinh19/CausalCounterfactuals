@@ -1,16 +1,18 @@
+import argparse
+from pathlib import Path
+
 import pandas as pd
 import numpy as np
 import lingam
 
 import dice_ml
+from dice_ml.explainer_interfaces.feasible_base_vae import SamplingLimitError
 from dice_ml.utils.neuralnetworks import train_and_save_model
 from sklearn.model_selection import train_test_split
 from dice_ml.utils.neuralnetworks import AdvancedNet
 
 import torch
 from torch.utils.data import Dataset
-
-from causal_data_augmentation.api_support.typing import GraphType
 
 
 class MyDataset(Dataset):
@@ -28,7 +30,7 @@ class MyDataset(Dataset):
 def load_data(path: str) -> pd.DataFrame:
     column_names = ["age", "workclass", "fnlwgt", "education", "education-num", "matiral-status", "occupation",
                     "relationship", "race", "sex", "captital-gain", "captital-loss", "hours-per-week", "native-country", "class"]
-    data = pd.read_csv(path, delimiter=', ', names=column_names)
+    data = pd.read_csv(path, delimiter=', ', names=column_names, engine='python')
     data['class'] = data['class'].replace({'<=50K': 0, '>50K': 1})
     data = data.drop(["captital-loss", "captital-gain", "education", "fnlwgt"], axis=1)
     # data = data.select_dtypes('number')
@@ -50,7 +52,7 @@ def normalize_df(df):
         result[feature_name] = (df[feature_name] - min_value) / (max_value - min_value)
     return result
 
-def estimate_lingam(X: pd.DataFrame, prior_knowledge_matrix=None) -> GraphType:
+def estimate_lingam(X: pd.DataFrame, prior_knowledge_matrix=None) -> tuple[pd.Index, list, list]:
     model = lingam.DirectLiNGAM(prior_knowledge=prior_knowledge_matrix)
     model.fit(X)
     vertices = X.columns
@@ -122,8 +124,17 @@ def create_prior_knowledge_matrix(df, prior_causal_features):
     return prior_knowledge_matrix
 
 
+parser = argparse.ArgumentParser(description="Run the Adult counterfactual example.")
+parser.add_argument("--max-queries", type=int, default=1,
+                    help="Try this many held-out rows in order, stopping at the first complete set.")
+args = parser.parse_args()
+if args.max_queries < 1:
+    parser.error("--max-queries must be positive")
+
 # Processing data, creating train_dataset and test_dataset
-data = load_data("/Users/dinhdinh/Documents/SC_19125039_INTEGRATING CAUSAL CONSTRAINTS INTO COUNTERFACTUAL EXPLANATIONS/datasets/adult.csv")
+source_dir = Path(__file__).resolve().parent
+data = load_data(str(source_dir.parent / "datasets" / "adult.csv"))
+(source_dir / "dice_ml" / "utils" / "sample_trained_models").mkdir(parents=True, exist_ok=True)
 dataset = data.drop(["class"], axis = 1)
 target = data["class"]  # outcome variable
 train_dataset, test_dataset, _, _ = train_test_split(data, target, test_size=0.2, random_state = 1, stratify=target)
@@ -264,20 +275,34 @@ data_training = data_training.drop(['class'], axis = 1)
 
 exp.train(None, 87, data_training, pre_trained=0)
 
-# Select a random set from test data
-query_instance = test_dataset.drop(columns="class")[0:1]
+# Preserve the first held-out query by default. Report every skipped row in demo mode.
+queries = test_dataset.drop(columns="class").head(args.max_queries)
+for position in range(len(queries)):
+    query = queries.iloc[[position]]
+    try:
+        result = exp.generate_counterfactuals(query, total_CFs=10, desired_class="opposite")
+    except SamplingLimitError as err:
+        print(f"Held-out row {position + 1}: {err}")
+        continue
 
-# generate counterfactuals
-dice_exp = exp.generate_counterfactuals(query_instance, total_CFs=10, desired_class="opposite")
-# visualize the results
-dice_exp.visualize_as_dataframe(show_only_changes=False)
+    # The decoder scores continuous proposals before categorical rounding.
+    # Recheck the displayed candidates using the actual classifier.
+    def predict_rows(rows):
+        features = rows.drop(columns="class")
+        encoded = exp.data_interface.get_ohe_min_max_normalized_data(features)
+        with torch.no_grad():
+            return model(torch.tensor(encoded.values).float()).argmax(dim=1).numpy()
 
-
-           
-
-
-
-
-
-
-
+    source_label = predict_rows(result.test_instance_df)[0]
+    decoded = result.final_cfs_df.copy()
+    decoded["class"] = predict_rows(decoded)
+    changed = decoded["class"] != source_label
+    print(f"Held-out row {position + 1}: {changed.sum()} of {len(decoded)} candidates "
+          "change the prediction after decoding.")
+    print("Original query")
+    print(result.test_instance_df.to_string(index=False))
+    print("Decoded candidates with verified predictions")
+    print(decoded.to_string(index=False))
+    break
+else:
+    print(f"No complete set of proposals in {len(queries)} held-out row(s).")

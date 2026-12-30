@@ -1,0 +1,10 @@
+# Python 3.11, for the PyTorch Adult example with the bundled DiCE code.
+numpy==1.26.4
+pandas==1.5.3
+scipy==1.13.1
+scikit-learn==1.5.2
+torch==2.8.0
+lingam==1.9.1
+raiutils==0.4.2
+jsonschema>=4.18,<5
+tqdm>=4.65,<5

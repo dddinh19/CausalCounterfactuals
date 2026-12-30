@@ -64,6 +64,10 @@ def mahalanobis_distance(x1, x2, Sigma):
     
     return distance
 
+class SamplingLimitError(RuntimeError):
+    """The generator exhausted its draw budget on one query."""
+
+
 class FeasibleBaseVAE(ExplainerBase):
 
     def __init__(self, data_interface, model_interface, **kwargs):
@@ -272,11 +276,18 @@ class FeasibleBaseVAE(ExplainerBase):
             curr_test_pred = train_y.numpy()
 
             for _ in range(total_CFs):
-                x_true, x_pred, cf_label = \
-                    self.cf_vae.compute_elbo(train_x, 1.0-train_y, self.pred_model)
-                while(cf_label == train_y):
-                    x_true, x_pred, cf_label = \
-                        self.cf_vae.compute_elbo(train_x, 1.0-train_y, self.pred_model)
+                # A stochastic decoder may never produce the opposite class.
+                for _attempt in range(100):
+                    with torch.no_grad():
+                        x_true, x_pred, cf_label = self.cf_vae.compute_elbo(
+                            train_x, 1.0-train_y, self.pred_model)
+                    if cf_label != train_y:
+                        break
+                else:
+                    raise SamplingLimitError(
+                        "No opposite-class proposal in 100 draws for candidate "
+                        f"{len(curr_gen_cf) + 1} of {total_CFs}."
+                    )
 
                 x_pred = x_pred.detach().numpy()
                 # Converting mixed scores into one hot feature representations
@@ -319,7 +330,8 @@ class FeasibleBaseVAE(ExplainerBase):
         test_instance_df = self.data_interface.get_inverse_ohe_min_max_normalized_data(result['query-instance'])
         
         x_values = test_instance_df.values
-        cf_values = final_cfs_df.values
+        # Compare the same input features on both sides, excluding the predicted label.
+        cf_values = final_cfs_df[test_instance_df.columns].values
         k = total_CFs
         
         continuous_diversity = 0
@@ -329,10 +341,10 @@ class FeasibleBaseVAE(ExplainerBase):
         categorical_proximity = 0
         sparsity = 0
 
-        categorical_indexes = self.cf_vae.categorical_feature_indexes
-        continuous_indexes = self.cf_vae.continuous_feature_indexes
+        categorical_indexes = self.data_interface.categorical_feature_indexes
+        continuous_indexes = self.data_interface.continuous_feature_indexes
 
-        df = self.cf_vae.original_data
+        df = self.data_interface.data_df
 
         continuous_data = df.values[:, continuous_indexes]
 
